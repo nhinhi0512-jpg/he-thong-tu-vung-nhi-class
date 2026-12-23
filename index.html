@@ -3630,30 +3630,87 @@
         return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
-    function buildMeaningQuestion(item, scopePool, allPool) {
+    // Làm sạch nghĩa hiển thị: bỏ nhãn (A1)-(C2) ở cuối nếu có
+    function cleanMeaningText(str) {
+        return String(str || '')
+            .replace(/\s*\(\s*(?:A1|A2|B1|B2|C1|C2)\s*\)\s*/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    // Suy luận nhóm từ loại cơ bản (verb / noun / adj / adv / other)
+    function inferPosGroup(item) {
+        const rawPos = String(item.pos || '').toLowerCase();
+        if (/\b(v|vb|verb|phrasal verb|vp)\b/.test(rawPos)) return 'verb';
+        if (/\b(n|noun|np)\b/.test(rawPos)) return 'noun';
+        if (/\b(adj|adjective)\b/.test(rawPos)) return 'adj';
+        if (/\b(adv|adverb)\b/.test(rawPos)) return 'adv';
+
+        const wordPos = String(item.word || '').toLowerCase();
+        if (/\(\s*(v|vb|verb)\s*\)/.test(wordPos)) return 'verb';
+        if (/\(\s*(n|noun)\s*\)/.test(wordPos)) return 'noun';
+        if (/\(\s*(adj|adjective)\s*\)/.test(wordPos)) return 'adj';
+        if (/\(\s*(adv|adverb)\s*\)/.test(wordPos)) return 'adv';
+
+        const m = cleanMeaningText(item.meaning).toLowerCase();
+        if (/^(sự |việc |cái |cuộc |người |nhà |bản |mối |hệ |quá trình |tình trạng )/.test(m)) return 'noun';
+        if (/^(một cách |rất )/.test(m)) return 'adv';
+        return 'other';
+    }
+
+    function isNegativePrefixWord(word) {
+        return /^(un|in|im|ir|il|dis|non)[a-z]{3,}/i.test(String(word || '').trim());
+    }
+
+    function isNegativeMeaning(meaning) {
+        return /\b(không|chưa|chẳng|vô|bất|phi|thiếu|mất)\b/i.test(String(meaning || '').toLowerCase());
+    }
+
+    function buildMeaningQuestion(item, scopePool, allPool, usedDistractors = new Set()) {
         const combinedPool = scopePool.length >= 4 ? scopePool : allPool;
         const direction = Math.random() < 0.65 ? 'EN_TO_VI' : 'VI_TO_EN';
+        const targetPos = inferPosGroup(item);
 
         if (direction === 'EN_TO_VI') {
-            const distractors = shuffleArray(
-                combinedPool.filter(w =>
-                    (w.word || '').toLowerCase() !== (item.word || '').toLowerCase() &&
-                    (w.meaning || '').trim().toLowerCase() !== (item.meaning || '').trim().toLowerCase()
-                )
-            );
+            const targetMeaning = cleanMeaningText(item.meaning);
+            const targetLen = targetMeaning.length;
+            const needNegative = isNegativePrefixWord(item.word) && isNegativeMeaning(targetMeaning);
+
+            const candidates = combinedPool
+                .filter(w => (w.word || '').toLowerCase() !== (item.word || '').toLowerCase())
+                .map(w => ({
+                    cleanMeaning: cleanMeaningText(w.meaning),
+                    posGroup: inferPosGroup(w)
+                }))
+                .filter(c => c.cleanMeaning && c.cleanMeaning.toLowerCase() !== targetMeaning.toLowerCase());
+
+            const scored = candidates.map(c => {
+                let score = 0;
+                const key = 'vi::' + c.cleanMeaning.toLowerCase();
+                if (!usedDistractors.has(key)) score += 1000;
+                if (needNegative && isNegativeMeaning(c.cleanMeaning)) score += 300;
+                if (!needNegative && !isNegativeMeaning(c.cleanMeaning)) score += 100;
+                if (targetPos !== 'other' && c.posGroup === targetPos) score += 200;
+                const lenDiff = Math.abs(c.cleanMeaning.length - targetLen);
+                score -= Math.min(lenDiff * 3, 180);
+                score += Math.random() * 40;
+                return { ...c, key, score };
+            }).sort((a, b) => b.score - a.score);
+
             const uniqueMeaningOpts = [];
-            const seenMeanings = new Set([(item.meaning || '').trim().toLowerCase()]);
-            for (const d of distractors) {
-                const m = (d.meaning || '').trim();
+            const seenMeanings = new Set([targetMeaning.toLowerCase()]);
+            for (const d of scored) {
+                const m = d.cleanMeaning;
                 if (m && !seenMeanings.has(m.toLowerCase())) {
                     seenMeanings.add(m.toLowerCase());
                     uniqueMeaningOpts.push(m);
+                    usedDistractors.add(d.key);
                 }
                 if (uniqueMeaningOpts.length === 3) break;
             }
             if (uniqueMeaningOpts.length < 1) return null;
 
-            const options = shuffleArray([item.meaning.trim(), ...uniqueMeaningOpts]);
+            const options = shuffleArray([targetMeaning, ...uniqueMeaningOpts]);
             return {
                 kind: 'meaning',
                 kindLabel: 'Nghĩa của từ (EN → VI)',
@@ -3663,44 +3720,68 @@
                 audioWord: item.word,
                 contextHint: item.example_en ? `Ví dụ: "${item.example_en}"` : '',
                 options,
-                answer: item.meaning.trim(),
+                answer: targetMeaning,
                 item
             };
         } else {
-            const distractors = shuffleArray(
-                combinedPool.filter(w =>
-                    (w.word || '').toLowerCase() !== (item.word || '').toLowerCase() &&
-                    (w.meaning || '').trim().toLowerCase() !== (item.meaning || '').trim().toLowerCase()
+            const targetWord = (item.word || '').trim();
+            const targetMeaning = cleanMeaningText(item.meaning);
+            const targetLen = targetWord.length;
+            const needNegative = isNegativePrefixWord(targetWord);
+
+            const candidates = combinedPool
+                .filter(w =>
+                    (w.word || '').trim().toLowerCase() !== targetWord.toLowerCase() &&
+                    cleanMeaningText(w.meaning).toLowerCase() !== targetMeaning.toLowerCase()
                 )
-            );
+                .map(w => ({
+                    cleanWord: (w.word || '').trim(),
+                    posGroup: inferPosGroup(w)
+                }))
+                .filter(c => c.cleanWord);
+
+            const scored = candidates.map(c => {
+                let score = 0;
+                const key = 'en::' + c.cleanWord.toLowerCase();
+                if (!usedDistractors.has(key)) score += 1000;
+                if (needNegative && isNegativePrefixWord(c.cleanWord)) score += 300;
+                if (!needNegative && !isNegativePrefixWord(c.cleanWord)) score += 100;
+                if (targetPos !== 'other' && c.posGroup === targetPos) score += 200;
+                const lenDiff = Math.abs(c.cleanWord.length - targetLen);
+                score -= Math.min(lenDiff * 12, 160);
+                score += Math.random() * 40;
+                return { ...c, key, score };
+            }).sort((a, b) => b.score - a.score);
+
             const uniqueWordOpts = [];
-            const seenWords = new Set([(item.word || '').trim().toLowerCase()]);
-            for (const d of distractors) {
-                const w = (d.word || '').trim();
+            const seenWords = new Set([targetWord.toLowerCase()]);
+            for (const d of scored) {
+                const w = d.cleanWord;
                 if (w && !seenWords.has(w.toLowerCase())) {
                     seenWords.add(w.toLowerCase());
                     uniqueWordOpts.push(w);
+                    usedDistractors.add(d.key);
                 }
                 if (uniqueWordOpts.length === 3) break;
             }
             if (uniqueWordOpts.length < 1) return null;
 
-            const options = shuffleArray([item.word.trim(), ...uniqueWordOpts]);
+            const options = shuffleArray([targetWord, ...uniqueWordOpts]);
             let maskedEx = '';
             if (item.example_en) {
-                const rx = new RegExp(`\\b${escapeRegex(item.word)}\\w*\\b`, 'gi');
+                const rx = new RegExp(`\\b${escapeRegex(targetWord)}\\w*\\b`, 'gi');
                 maskedEx = item.example_en.replace(rx, '________');
             }
             return {
                 kind: 'meaning',
                 kindLabel: 'Nghĩa của từ (VI → EN)',
                 promptLabel: 'Từ tiếng Anh nào có nghĩa là:',
-                promptMain: item.meaning,
+                promptMain: targetMeaning,
                 ipa: '',
                 audioWord: '',
                 contextHint: maskedEx ? `Ngữ cảnh: "${maskedEx}"` : '',
                 options,
-                answer: item.word.trim(),
+                answer: targetWord,
                 item
             };
         }
@@ -3957,9 +4038,10 @@
     function createQuizQuestionSet(pool, modes, targetCount) {
         const questions = [];
         const shuffledPool = shuffleArray(pool);
+        const usedDistractors = new Set();
 
         const tryBuildForMode = (item, mode) => {
-            if (mode === 'meaning') return buildMeaningQuestion(item, pool, vocabularyData);
+            if (mode === 'meaning') return buildMeaningQuestion(item, pool, vocabularyData, usedDistractors);
             if (mode === 'wordform') return buildWordFormQuestion(item);
             if (mode === 'collocation') return buildCollocationQuestion(item, pool, vocabularyData);
             return null;
